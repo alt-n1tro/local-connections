@@ -632,6 +632,133 @@
   line-height: 1.5;
 }
 
+/* ----- search window ----- */
+.modal.lc-search-modal {
+  width: min(880px, 92vw);
+  max-width: 92vw;
+  height: min(780px, 86vh);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.lc-search-modal .modal-content.lc-sm {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+}
+.lc-sm .lc-sm-input {
+  width: 100%;
+  font-size: var(--font-ui-medium);
+  padding: 8px 12px;
+}
+.lc-sm .lc-sm-status {
+  margin: 8px 2px 10px 2px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.lc-sm .lc-sm-status.lc-sm-error {
+  color: var(--text-error);
+}
+.lc-sm .lc-sm-results {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+.lc-sm .lc-sm-card {
+  padding: 8px 12px 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+.lc-sm .lc-sm-card.is-selected {
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+.lc-sm .lc-sm-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.lc-sm .lc-sm-score,
+.lc-sm .lc-sm-para-score {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  flex: 0 0 auto;
+}
+.lc-sm .lc-sm-score {
+  color: var(--text-muted);
+}
+.lc-sm .lc-sm-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+.lc-sm .lc-sm-badge {
+  flex: 0 0 auto;
+  font-size: var(--font-smallest);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.lc-sm .lc-sm-copy {
+  flex: 0 0 auto;
+  font-size: var(--font-smallest);
+  padding: 2px 8px;
+  height: auto;
+  color: var(--text-muted);
+  background: transparent;
+  box-shadow: none;
+  border: 1px solid var(--background-modifier-border);
+}
+.lc-sm .lc-sm-copy:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+.lc-sm .lc-sm-meta {
+  margin: 2px 0 4px 0;
+  font-size: var(--font-smallest);
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+.lc-sm .lc-sm-para {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 4px 0 0 0;
+}
+.lc-sm .lc-sm-para-text {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.45;
+  border-left: 2px solid var(--background-modifier-border);
+  padding-left: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.lc-sm .lc-sm-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 30px 0;
+  color: var(--text-muted);
+}
+.lc-sm .lc-sm-footer {
+  margin-top: 8px;
+  font-size: var(--font-smallest);
+  color: var(--text-faint);
+  text-align: center;
+}
+
 /* ============================================================================
    Settings tab
    ==========================================================================*/

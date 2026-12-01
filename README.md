@@ -25,6 +25,7 @@ Notes you already link to are left out. Every result has a **Copy link** button.
 Also in the panel:
 
 - **Semantic search**: type a sentence and find notes and paragraphs by meaning, not exact words.
+- **Search window**: a bigger search in the middle of the screen, with each matching note's folder, its scores and its best-matching paragraphs. Open it with the command *Open semantic search window*, or give it a hotkey under **Settings → Hotkeys** (for example Ctrl/Cmd+Shift+S).
 - **Drift**: how well the current note's title still fits what you wrote. Click it to see which paragraphs drift away from it.
 - **Gravity**: a small box at the top of the Notes tab with notes your recent writing keeps coming back to. You can turn it off in the settings.
 - **Pause**: stops re-indexing while you write. It catches up when you resume.

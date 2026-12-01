@@ -753,6 +753,13 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       name: 'Open Local Connections panel',
       callback: () => this.activateView(),
     });
+    // No default hotkey: Obsidian's guidelines ask plugins not to claim keys.
+    // Assign one in Settings -> Hotkeys (e.g. Ctrl/Cmd+Shift+S).
+    this.addCommand({
+      id: 'open-search-window',
+      name: 'Open semantic search window',
+      callback: () => this.openSearchWindow(),
+    });
     this.addCommand({
       id: 'reembed-all',
       name: 'Re-embed entire vault',
@@ -2138,6 +2145,55 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     };
   }
 
+  // Search for the big search window: one result per NOTE, ranked by its best
+  // evidence (the whole note or its best paragraph, whichever matches the query
+  // more closely), with that note's best-matching paragraphs attached. Same
+  // cosine + scaling as everywhere else, so scores compare with the panel's.
+  async searchGrouped(query, { limit = 50, perNote = 3 } = {}) {
+    const q = (query || '').trim();
+    if (!q) return { query: q, results: [], searched: 0 };
+    const qvec = await this.embedText(q);
+    const results = [];
+    let searched = 0;
+    for (const [path, entry] of Object.entries(this.store)) {
+      if (!entry) continue;
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile)) continue;
+      if (this.isExcluded(file)) continue; // stale entry for a note moved out of the allowlist
+      searched++;
+      let noteRaw = entry.noteVec ? cosine(qvec, entry.noteVec) : null;
+      if (noteRaw != null && noteRaw <= -1) noteRaw = null;
+      const paragraphs = [];
+      const blocks = Array.isArray(entry.blocks) ? entry.blocks : [];
+      blocks.forEach((b, index) => {
+        if (!b || !b.vec) return;
+        const raw = cosine(qvec, b.vec);
+        if (raw > -1) paragraphs.push({ index, text: b.text, raw, scaled: powerScale(raw) });
+      });
+      paragraphs.sort((a, b) => b.raw - a.raw);
+      const best = Math.max(noteRaw == null ? -1 : noteRaw, paragraphs.length ? paragraphs[0].raw : -1);
+      if (best <= -1) continue;
+      results.push({
+        file,
+        raw: best,
+        scaled: powerScale(best),
+        noteRaw,
+        noteScaled: noteRaw == null ? null : powerScale(noteRaw),
+        paragraphs: paragraphs.slice(0, perNote),
+        paragraphCount: blocks.length,
+      });
+    }
+    results.sort((a, b) => b.raw - a.raw);
+    return { query: q, results: results.slice(0, limit), searched };
+  }
+
+  openSearchWindow() {
+    if (this.unloaded) return;
+    if (this.searchModal) return; // already open
+    this.searchModal = new SearchModal(this.app, this);
+    this.searchModal.open();
+  }
+
   // Title-vs-content drift for the current note. Uses the stored title vector,
   // body vector, and block vectors — no new embedding needed. Returns raw
   // cosine values (relative comparison; not pass/fail). Blocks stay in
@@ -2951,6 +3007,216 @@ class DriftModal extends Modal {
 
   onClose() {
     this.contentEl.empty();
+  }
+}
+
+// ---------- search window ----------
+
+// A large search window in the middle of the screen. One card per note:
+// score, title, folder, how the note and its paragraphs scored, and its best
+// matching paragraphs. Keyboard: Enter searches (or opens the selected note
+// once results are shown), Up/Down move, Ctrl/Cmd+Enter opens in a new tab,
+// Esc closes. The last search is kept for the session, so reopening the
+// window brings you back to where you were.
+class SearchModal extends Modal {
+  constructor(app, plugin) {
+    super(app);
+    this.plugin = plugin;
+    const last = plugin.lastSearchWindow || null;
+    this.query = last ? last.query : '';
+    this.data = last ? last.data : null; // { query, results, searched }
+    this.selected = last ? last.selected || 0 : 0;
+    this.searching = false;
+    this.error = null;
+    this.token = 0;
+  }
+
+  onOpen() {
+    this.modalEl.addClass('lc-search-modal');
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass('lc-sm');
+
+    const bar = contentEl.createDiv({ cls: 'lc-sm-bar' });
+    this.input = bar.createEl('input', {
+      cls: 'lc-sm-input',
+      attr: { type: 'text', placeholder: 'Search your notes by meaning\u2026', spellcheck: 'false' },
+    });
+    this.input.value = this.query;
+    this.status = contentEl.createDiv({ cls: 'lc-sm-status' });
+    this.list = contentEl.createDiv({ cls: 'lc-sm-results' });
+    this.footer = contentEl.createDiv({
+      cls: 'lc-sm-footer',
+      text: 'Enter search \u00B7 \u2191\u2193 move \u00B7 Enter open \u00B7 Ctrl/Cmd+Enter open in new tab \u00B7 Esc close',
+    });
+
+    this.input.addEventListener('keydown', (evt) => this.onKey(evt));
+    this.input.addEventListener('input', () => this.renderStatus());
+    this.linked = new Set();
+    this.renderAll();
+    setTimeout(() => { this.input.focus(); this.input.select(); }, 0);
+    this.loadLinked();
+  }
+
+  // Notes the open note already links to, for the "linked" badge.
+  async loadLinked() {
+    const active = this.plugin.app.workspace.getActiveFile();
+    if (!active || active.extension !== 'md') return;
+    try {
+      this.linked = this.plugin.linkedTargetsFor(await this.plugin.app.vault.cachedRead(active));
+      if (this.list) this.renderResults();
+    } catch (e) { /* no badges, nothing else lost */ }
+  }
+
+  onKey(evt) {
+    const n = this.data ? this.data.results.length : 0;
+    if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
+      if (!n) return;
+      evt.preventDefault();
+      this.select(this.selected + (evt.key === 'ArrowDown' ? 1 : -1));
+      return;
+    }
+    if (evt.key !== 'Enter' || evt.isComposing) return;
+    evt.preventDefault();
+    const q = this.input.value.trim();
+    // Same query as the results on screen: Enter opens the selected note.
+    if (n && this.data && q === this.data.query) {
+      this.openResult(this.data.results[this.selected], evt.ctrlKey || evt.metaKey);
+    } else {
+      this.run(q);
+    }
+  }
+
+  async run(q) {
+    if (!q) return;
+    if (!this.plugin.hasFolders()) { this.error = null; this.data = null; this.renderAll(); return; }
+    const token = ++this.token; // only the latest search may draw its results
+    this.searching = true;
+    this.error = null;
+    this.renderStatus();
+    try {
+      const data = await this.plugin.searchGrouped(q);
+      if (token !== this.token) return;
+      this.data = data;
+      this.selected = 0;
+      this.remember();
+    } catch (e) {
+      if (token !== this.token) return;
+      this.error = (e && e.message) || String(e);
+    } finally {
+      if (token === this.token) {
+        this.searching = false;
+        this.renderAll();
+      }
+    }
+  }
+
+  remember() {
+    this.plugin.lastSearchWindow = { query: this.data ? this.data.query : '', data: this.data, selected: this.selected };
+  }
+
+  select(i) {
+    const n = this.data ? this.data.results.length : 0;
+    if (!n) return;
+    this.selected = Math.max(0, Math.min(n - 1, i));
+    this.remember();
+    this.cards.forEach((c, j) => c.toggleClass('is-selected', j === this.selected));
+    const el = this.cards[this.selected];
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+  }
+
+  openResult(r, newTab) {
+    if (!r) return;
+    this.close();
+    this.plugin.app.workspace.openLinkText(r.file.path, '', !!newTab);
+  }
+
+  renderAll() {
+    this.renderStatus();
+    this.renderResults();
+  }
+
+  renderStatus() {
+    const s = this.status;
+    if (!s) return;
+    s.empty();
+    s.removeClass('lc-sm-error');
+    if (this.searching) { s.setText('Searching\u2026'); return; }
+    if (this.error) {
+      s.addClass('lc-sm-error');
+      s.setText(`Search failed: ${this.error}. Is Ollama running with "${TUNABLES.MODEL}"?`);
+      return;
+    }
+    if (!this.plugin.hasFolders()) { s.setText('No folders are indexed yet.'); return; }
+    if (!this.data) { s.setText('Type a sentence or a question and press Enter.'); return; }
+    const n = this.data.results.length;
+    let text = n === 0
+      ? `Nothing matched in ${this.data.searched.toLocaleString('en-US')} notes.`
+      : `Top ${n} of ${this.data.searched.toLocaleString('en-US')} notes for \u201C${this.data.query}\u201D`;
+    if (this.input && this.input.value.trim() !== this.data.query) text += ' \u00B7 press Enter to search again';
+    if (this.plugin.embedding) text += ' \u00B7 indexing is still running, so results may be incomplete';
+    s.setText(text);
+  }
+
+  renderResults() {
+    const list = this.list;
+    if (!list) return;
+    list.empty();
+    this.cards = [];
+    if (!this.plugin.hasFolders()) {
+      const box = list.createDiv({ cls: 'lc-sm-empty' });
+      box.createDiv({ text: 'Choose which folders to index first.' });
+      const b = box.createEl('button', { cls: 'mod-cta', text: 'Choose folders' });
+      b.addEventListener('click', () => { this.close(); this.plugin.openFolderPrompt(); });
+      return;
+    }
+    if (!this.data || this.data.results.length === 0) return;
+
+    const active = this.plugin.app.workspace.getActiveFile();
+    const linked = this.linked || new Set();
+    const isLinked = (f) => linked.has(f.basename.toLowerCase()) || linked.has(f.path.replace(/\.md$/i, '').toLowerCase());
+    const fmt = (raw, scaled) => this.plugin.formatScore(raw, scaled);
+
+    this.data.results.forEach((r, i) => {
+      const card = list.createDiv({ cls: 'lc-sm-card' + (i === this.selected ? ' is-selected' : '') });
+      this.cards.push(card);
+      card.addEventListener('mouseenter', () => { if (this.selected !== i) this.select(i); });
+      card.addEventListener('click', (evt) => this.openResult(r, evt.ctrlKey || evt.metaKey));
+
+      const head = card.createDiv({ cls: 'lc-sm-head' });
+      head.createSpan({ cls: 'lc-sm-score', text: fmt(r.raw, r.scaled) });
+      const title = head.createSpan({ cls: 'lc-sm-title', text: r.file.basename });
+      title.setAttr('title', r.file.path);
+      if (active && active.path === r.file.path) head.createSpan({ cls: 'lc-sm-badge', text: 'open now' });
+      else if (isLinked(r.file)) head.createSpan({ cls: 'lc-sm-badge', text: 'linked' });
+      const copy = head.createEl('button', { cls: 'lc-sm-copy', text: 'Copy link' });
+      copy.addEventListener('click', async (evt) => {
+        evt.stopPropagation();
+        const src = active ? active.path : '';
+        await navigator.clipboard.writeText(`[[${this.plugin.app.metadataCache.fileToLinktext(r.file, src)}]]`);
+        copy.setText('Copied \u2713');
+        setTimeout(() => copy.setText('Copy link'), 1200);
+      });
+
+      const folder = r.file.parent && r.file.parent.path && r.file.parent.path !== '/' ? r.file.parent.path : 'Vault root';
+      const parts = [folder];
+      parts.push(r.noteRaw == null ? 'note too long to score as a whole' : `whole note ${fmt(r.noteRaw, r.noteScaled)}`);
+      if (r.paragraphs.length) parts.push(`best paragraph ${fmt(r.paragraphs[0].raw, r.paragraphs[0].scaled)}`);
+      parts.push(`${r.paragraphCount} ${r.paragraphCount === 1 ? 'paragraph' : 'paragraphs'}`);
+      card.createDiv({ cls: 'lc-sm-meta', text: parts.join(' \u00B7 ') });
+
+      for (const p of r.paragraphs) {
+        const row = card.createDiv({ cls: 'lc-sm-para' });
+        row.createSpan({ cls: 'lc-sm-para-score', text: fmt(p.raw, p.scaled) });
+        row.createSpan({ cls: 'lc-sm-para-text', text: truncate(p.text, TUNABLES.BLOCK_PREVIEW_CHARS) });
+      }
+    });
+  }
+
+  onClose() {
+    this.token++; // a search still running must not draw into a closed window
+    this.contentEl.empty();
+    if (this.plugin.searchModal === this) this.plugin.searchModal = null;
   }
 }
 
