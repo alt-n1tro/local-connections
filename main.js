@@ -575,6 +575,25 @@ function stripLinks(line) {
   return out.startsWith(indent) ? indent + out.slice(indent.length).replace(/^ +/, '') : out;
 }
 
+// Turn selected text into a search query, cleaned like note text: links keep
+// only their visible words; embeds, images and comments go. Unlike notes,
+// nothing is dropped for being short, and line breaks become spaces (the
+// search box is one line). Capped like a whole note.
+function queryFromSelection(text) {
+  const raw = String(text || '');
+  const cleaned = raw
+    .replace(/!\[\[[^\]]*\]\]/g, ' ')
+    .replace(/!\[[^\]]*\]\((?:[^()]|\([^()]*\))*\)/g, ' ')
+    .replace(/<img\b[^>]*>/gi, ' ')
+    .replace(/%%[\s\S]*?%%/g, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .split('\n').map(stripLinks).join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const q = cleaned || raw.replace(/\s+/g, ' ').trim();
+  return q.length > TUNABLES.NOTE_EMBED_MAX_CHARS ? q.slice(0, TUNABLES.NOTE_EMBED_MAX_CHARS) : q;
+}
+
 // Remove fenced code blocks (``` or ~~~), line by line, the way Markdown reads
 // them: a fence opens only at the start of a line (indentation, ">" quote marks
 // and a list marker may come first), closes on a line with the same character
@@ -777,6 +796,19 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     });
 
     this.addSettingTab(new LocalConnectionsSettingTab(this.app, this));
+
+    // Right-click on selected text in a note: search for it in the search window.
+    this.registerEvent(
+      this.app.workspace.on('editor-menu', (menu, editor, view) => {
+        const selection = editor && editor.getSelection ? editor.getSelection() : '';
+        if (!selection || !selection.trim()) return;
+        const from = view && view.file ? view.file.path : null;
+        menu.addItem((item) => item
+          .setTitle('Semantically search this')
+          .setIcon('search')
+          .onClick(() => this.openSearchWindow(selection, { exclude: from })));
+      })
+    );
 
     this.registerEvent(
       this.app.workspace.on('active-leaf-change', liveDebounce(() => {
@@ -2149,7 +2181,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
   // evidence (the whole note or its best paragraph, whichever matches the query
   // more closely), with that note's best-matching paragraphs attached. Same
   // cosine + scaling as everywhere else, so scores compare with the panel's.
-  async searchGrouped(query, { limit = 50, perNote = 3 } = {}) {
+  async searchGrouped(query, { limit = 50, perNote = 3, exclude = null } = {}) {
     const q = (query || '').trim();
     if (!q) return { query: q, results: [], searched: 0 };
     const qvec = await this.embedText(q);
@@ -2160,6 +2192,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) continue;
       if (this.isExcluded(file)) continue; // stale entry for a note moved out of the allowlist
+      if (exclude && path === exclude) continue; // the note a selection came from
       searched++;
       let noteRaw = entry.noteVec ? cosine(qvec, entry.noteVec) : null;
       if (noteRaw != null && noteRaw <= -1) noteRaw = null;
@@ -2184,13 +2217,20 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       });
     }
     results.sort((a, b) => b.raw - a.raw);
-    return { query: q, results: results.slice(0, limit), searched };
+    return { query: q, results: results.slice(0, limit), searched, excluded: exclude || null };
   }
 
-  openSearchWindow() {
+  // Open the search window. With `query` (e.g. text selected in a note) it
+  // searches for it right away; `exclude` leaves out the note it came from,
+  // which would otherwise always match itself best.
+  openSearchWindow(query, opts) {
     if (this.unloaded) return;
-    if (this.searchModal) return; // already open
-    this.searchModal = new SearchModal(this.app, this);
+    const q = query == null ? null : queryFromSelection(query);
+    if (this.searchModal) { // already open: reuse it
+      if (q) this.searchModal.searchFor(q, opts);
+      return;
+    }
+    this.searchModal = new SearchModal(this.app, this, q, opts);
     this.searchModal.open();
   }
 
@@ -3019,11 +3059,12 @@ class DriftModal extends Modal {
 // Esc closes. The last search is kept for the session, so reopening the
 // window brings you back to where you were.
 class SearchModal extends Modal {
-  constructor(app, plugin) {
+  constructor(app, plugin, initialQuery, opts) {
     super(app);
     this.plugin = plugin;
+    this.initial = initialQuery ? { query: initialQuery, opts: opts || {} } : null;
     const last = plugin.lastSearchWindow || null;
-    this.query = last ? last.query : '';
+    this.query = this.initial ? initialQuery : (last ? last.query : '');
     this.data = last ? last.data : null; // { query, results, searched }
     this.selected = last ? last.selected || 0 : 0;
     this.searching = false;
@@ -3056,6 +3097,14 @@ class SearchModal extends Modal {
     this.renderAll();
     setTimeout(() => { this.input.focus(); this.input.select(); }, 0);
     this.loadLinked();
+    if (this.initial) this.searchFor(this.initial.query, this.initial.opts);
+  }
+
+  // Search for given text right away (from "Semantically search this").
+  searchFor(q, opts) {
+    if (!this.input) return;
+    this.input.value = q;
+    this.run(q, opts);
   }
 
   // Notes the open note already links to, for the "linked" badge.
@@ -3087,15 +3136,16 @@ class SearchModal extends Modal {
     }
   }
 
-  async run(q) {
+  async run(q, opts) {
     if (!q) return;
+    const exclude = opts && opts.exclude ? opts.exclude : null;
     if (!this.plugin.hasFolders()) { this.error = null; this.data = null; this.renderAll(); return; }
     const token = ++this.token; // only the latest search may draw its results
     this.searching = true;
     this.error = null;
     this.renderStatus();
     try {
-      const data = await this.plugin.searchGrouped(q);
+      const data = await this.plugin.searchGrouped(q, { exclude });
       if (token !== this.token) return;
       this.data = data;
       this.selected = 0;
@@ -3152,7 +3202,8 @@ class SearchModal extends Modal {
     const n = this.data.results.length;
     let text = n === 0
       ? `Nothing matched in ${this.data.searched.toLocaleString('en-US')} notes.`
-      : `Top ${n} of ${this.data.searched.toLocaleString('en-US')} notes for \u201C${this.data.query}\u201D`;
+      : `Top ${n} of ${this.data.searched.toLocaleString('en-US')} notes for \u201C${truncate(this.data.query, 80)}\u201D`;
+    if (this.data.excluded) text += ' \u00B7 not counting the note it came from';
     if (this.input && this.input.value.trim() !== this.data.query) text += ' \u00B7 press Enter to search again';
     if (this.plugin.embedding) text += ' \u00B7 indexing is still running, so results may be incomplete';
     s.setText(text);
