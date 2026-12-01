@@ -79,6 +79,9 @@ const TUNABLES = {
 
   // --- behavior ---
   DEFAULT_TAB: 'notes',     // which tab opens first: 'notes' | 'blocks'
+  // Where "Semantically search this" (right-click on selected text) searches:
+  // the side panel's search, or the big search window. 'panel' | 'window'
+  SELECTION_SEARCH_TARGET: 'panel',
   EXCLUDE_LINKED_NOTES: true, // hide notes you directly link out to (both sections)
 
   // --- consensus gate (Similar blocks) ---
@@ -189,6 +192,9 @@ const SETTINGS_SCHEMA = [
         desc: 'You’ve already made those connections.\nDefault: on' },
       { key: 'DEFAULT_TAB', name: 'Open on', type: 'select', options: { notes: 'Notes', blocks: 'Blocks' },
         desc: 'Which tab the panel shows first.\nDefault: Notes' },
+      { key: 'SELECTION_SEARCH_TARGET', name: 'Right-click search opens in', type: 'select',
+        options: { panel: 'Side panel', window: 'Search window' },
+        desc: 'Where \u201CSemantically search this\u201D sends the text you selected.\nDefault: Side panel' },
       { key: 'GRAVITY_ENABLED', name: 'Show Gravity', type: 'toggle',
         desc: 'A small box at the top of the Notes tab with notes your recent writing keeps returning to.\nDefault: on' },
     ],
@@ -806,7 +812,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
         menu.addItem((item) => item
           .setTitle('Semantically search this')
           .setIcon('search')
-          .onClick(() => this.openSearchWindow(selection, { exclude: from })));
+          .onClick(() => this.searchSelection(selection, from)));
       })
     );
 
@@ -2140,7 +2146,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
   // has no "current note". Same cosine + power-scaling as the panels, so scores
   // are comparable. Returns { notes, blocks } shaped exactly like computeAll so
   // the existing renderers can display them unchanged.
-  async searchByText(query) {
+  async searchByText(query, { exclude = null } = {}) {
     const q = (query || '').trim();
     if (!q) return { notes: [], blocks: [] };
     const qvec = await this.embedText(q);
@@ -2151,6 +2157,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       const file = this.app.vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) continue;
       if (this.isExcluded(file)) continue; // stale entry for a note moved out of the allowlist
+      if (exclude && path === exclude) continue; // the note a selection came from
 
       if (entry.noteVec) {
         const raw = cosine(qvec, entry.noteVec);
@@ -2218,6 +2225,21 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     }
     results.sort((a, b) => b.raw - a.raw);
     return { query: q, results: results.slice(0, limit), searched, excluded: exclude || null };
+  }
+
+  // "Semantically search this": search for selected text in the side panel or
+  // the search window, per the setting. Either way the note the text came from
+  // is left out, since it would always match itself best.
+  async searchSelection(text, fromPath) {
+    if (this.unloaded) return;
+    const opts = { exclude: fromPath || null };
+    // The search window is already open: search there, whatever the setting.
+    if (this.searchModal || TUNABLES.SELECTION_SEARCH_TARGET === 'window') { this.openSearchWindow(text, opts); return; }
+    const q = queryFromSelection(text);
+    if (!q) return;
+    await this.activateView();
+    const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+    if (leaf && leaf.view instanceof ConnectionsView) leaf.view.searchFor(q, opts);
   }
 
   // Open the search window. With `query` (e.g. text selected in a note) it
@@ -2662,16 +2684,32 @@ class ConnectionsView extends ItemView {
     if (!this.searchMode) {
       this.searchQuery = '';
       this.searchResults = null;
+      this.searchExclude = null;
+      this.searching = false;
+      this.searchToken = (this.searchToken || 0) + 1; // a search still running must not draw
       this.resetExpansions();
       this.notePath = null; // force a fresh context on the next note render
     }
     this.render();
   }
 
-  async runSearch(query) {
+  // Search for given text right away (from "Semantically search this"):
+  // switches the panel into search mode if it isn't already.
+  searchFor(q, opts) {
+    if (!this.searchMode) {
+      this.searchMode = true;
+      if (this.activeTab === 'strange') this.activeTab = 'notes'; // search has no Pairs tab
+    }
+    this.runSearch(q, opts);
+  }
+
+  async runSearch(query, opts) {
     this.searchQuery = query;
+    this.searchExclude = opts && opts.exclude ? opts.exclude : null;
+    const token = this.searchToken = (this.searchToken || 0) + 1; // only the latest search draws
     const q = (query || '').trim();
     if (!q) { this.searchResults = null; this.render(); return; }
+    if (!this.plugin.hasFolders()) { this.searchResults = null; this.render(); return; }
     // Capture the current note's outgoing links so matching results can be
     // marked as "already linked from the note you're reading".
     const active = this.plugin.app.workspace.getActiveFile();
@@ -2685,13 +2723,18 @@ class ConnectionsView extends ItemView {
     this.searching = true;
     this.render();
     try {
-      this.searchResults = await this.plugin.searchByText(q);
+      const results = await this.plugin.searchByText(q, { exclude: this.searchExclude });
+      if (token !== this.searchToken) return;
+      this.searchResults = results;
     } catch (e) {
+      if (token !== this.searchToken) return;
       this.searchResults = null;
       new Notice(`Local Connections: search failed — ${e.message || e}`);
     } finally {
-      this.searching = false;
-      this.render();
+      if (token === this.searchToken) {
+        this.searching = false;
+        this.render();
+      }
     }
   }
 
@@ -2723,6 +2766,9 @@ class ConnectionsView extends ItemView {
       return;
     }
 
+    if (this.searchExclude) {
+      container.createDiv({ cls: 'lc-search-note', text: 'Not counting the note the text came from.' });
+    }
     const sourceFile = this.plugin.app.workspace.getActiveFile() || { path: '' };
     this.renderResultTabs(container, this.searchResults, sourceFile, this.searchLinked, null);
   }

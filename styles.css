@@ -287,6 +287,13 @@
   line-height: 1.4;
 }
 
+/* "Not counting the note the text came from." under a right-click search. */
+.local-connections-panel .lc-search-note {
+  padding: 6px 12px 0 12px;
+  font-size: var(--font-smallest);
+  color: var(--text-faint);
+}
+
 /* "Choose folders" prompt in the panel when nothing is picked yet. */
 .local-connections-panel .lc-setup {
   display: flex;
