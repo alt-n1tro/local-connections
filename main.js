@@ -79,9 +79,6 @@ const TUNABLES = {
 
   // --- behavior ---
   DEFAULT_TAB: 'notes',     // which tab opens first: 'notes' | 'blocks'
-  // Where "Semantically search this" (right-click on selected text) searches:
-  // the side panel's search, or the big search window. 'panel' | 'window'
-  SELECTION_SEARCH_TARGET: 'panel',
   EXCLUDE_LINKED_NOTES: true, // hide notes you directly link out to (both sections)
 
   // --- consensus gate (Similar blocks) ---
@@ -118,6 +115,9 @@ const TUNABLES = {
   STRONG_NOTE_MIN: 0.8,
   STRONG_BLOCK_MIN: 0.8,
   STRONG_PAIR_MIN: 0.7,
+  // While searching, both tabs use this instead. A typed query scores lower
+  // against a note than two notes do against each other, so it's lower.
+  STRONG_SEARCH_MIN: 0.65,
 
   // --- gravity (top of Similar notes) ---
   // Which notes your RECENT thinking keeps circling: take the N most recently
@@ -192,9 +192,6 @@ const SETTINGS_SCHEMA = [
         desc: 'You’ve already made those connections.\nDefault: on' },
       { key: 'DEFAULT_TAB', name: 'Open on', type: 'select', options: { notes: 'Notes', blocks: 'Blocks' },
         desc: 'Which tab the panel shows first.\nDefault: Notes' },
-      { key: 'SELECTION_SEARCH_TARGET', name: 'Right-click search opens in', type: 'select',
-        options: { panel: 'Side panel', window: 'Search window' },
-        desc: 'Where \u201CSemantically search this\u201D sends the text you selected.\nDefault: Side panel' },
       { key: 'GRAVITY_ENABLED', name: 'Show Gravity', type: 'toggle',
         desc: 'A small box at the top of the Notes tab with notes your recent writing keeps returning to.\nDefault: on' },
     ],
@@ -209,6 +206,8 @@ const SETTINGS_SCHEMA = [
         desc: 'Default: 0.80' },
       { key: 'STRONG_PAIR_MIN', name: 'Pairs', type: 'slider', min: 0.5, max: 1, step: 0.01,
         desc: 'Compared against the body score.\nDefault: 0.70' },
+      { key: 'STRONG_SEARCH_MIN', name: 'Search', type: 'slider', min: 0.3, max: 1, step: 0.01,
+        desc: 'Used for both tabs while you search. A typed search scores lower than one note against another, so this is lower.\nDefault: 0.65' },
     ],
   },
 
@@ -778,13 +777,6 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       name: 'Open Local Connections panel',
       callback: () => this.activateView(),
     });
-    // No default hotkey: Obsidian's guidelines ask plugins not to claim keys.
-    // Assign one in Settings -> Hotkeys (e.g. Ctrl/Cmd+Shift+S).
-    this.addCommand({
-      id: 'open-search-window',
-      name: 'Open semantic search window',
-      callback: () => this.openSearchWindow(),
-    });
     this.addCommand({
       id: 'reembed-all',
       name: 'Re-embed entire vault',
@@ -803,7 +795,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
 
     this.addSettingTab(new LocalConnectionsSettingTab(this.app, this));
 
-    // Right-click on selected text in a note: search for it in the search window.
+    // Right-click on selected text in a note: search for it in the side panel.
     this.registerEvent(
       this.app.workspace.on('editor-menu', (menu, editor, view) => {
         const selection = editor && editor.getSelection ? editor.getSelection() : '';
@@ -2184,76 +2176,17 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     };
   }
 
-  // Search for the big search window: one result per NOTE, ranked by its best
-  // evidence (the whole note or its best paragraph, whichever matches the query
-  // more closely), with that note's best-matching paragraphs attached. Same
-  // cosine + scaling as everywhere else, so scores compare with the panel's.
-  async searchGrouped(query, { limit = 50, perNote = 3, exclude = null } = {}) {
-    const q = (query || '').trim();
-    if (!q) return { query: q, results: [], searched: 0 };
-    const qvec = await this.embedText(q);
-    const results = [];
-    let searched = 0;
-    for (const [path, entry] of Object.entries(this.store)) {
-      if (!entry) continue;
-      const file = this.app.vault.getAbstractFileByPath(path);
-      if (!(file instanceof TFile)) continue;
-      if (this.isExcluded(file)) continue; // stale entry for a note moved out of the allowlist
-      if (exclude && path === exclude) continue; // the note a selection came from
-      searched++;
-      let noteRaw = entry.noteVec ? cosine(qvec, entry.noteVec) : null;
-      if (noteRaw != null && noteRaw <= -1) noteRaw = null;
-      const paragraphs = [];
-      const blocks = Array.isArray(entry.blocks) ? entry.blocks : [];
-      blocks.forEach((b, index) => {
-        if (!b || !b.vec) return;
-        const raw = cosine(qvec, b.vec);
-        if (raw > -1) paragraphs.push({ index, text: b.text, raw, scaled: powerScale(raw) });
-      });
-      paragraphs.sort((a, b) => b.raw - a.raw);
-      const best = Math.max(noteRaw == null ? -1 : noteRaw, paragraphs.length ? paragraphs[0].raw : -1);
-      if (best <= -1) continue;
-      results.push({
-        file,
-        raw: best,
-        scaled: powerScale(best),
-        noteRaw,
-        noteScaled: noteRaw == null ? null : powerScale(noteRaw),
-        paragraphs: paragraphs.slice(0, perNote),
-        paragraphCount: blocks.length,
-      });
-    }
-    results.sort((a, b) => b.raw - a.raw);
-    return { query: q, results: results.slice(0, limit), searched, excluded: exclude || null };
-  }
-
-  // "Semantically search this": search for selected text in the side panel or
-  // the search window, per the setting. Either way the note the text came from
-  // is left out, since it would always match itself best.
+  // "Semantically search this": search for selected text in the side panel.
+  // The note the text came from is left out, since it would always match
+  // itself best.
   async searchSelection(text, fromPath) {
     if (this.unloaded) return;
     const opts = { exclude: fromPath || null };
-    // The search window is already open: search there, whatever the setting.
-    if (this.searchModal || TUNABLES.SELECTION_SEARCH_TARGET === 'window') { this.openSearchWindow(text, opts); return; }
     const q = queryFromSelection(text);
     if (!q) return;
     await this.activateView();
     const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
     if (leaf && leaf.view instanceof ConnectionsView) leaf.view.searchFor(q, opts);
-  }
-
-  // Open the search window. With `query` (e.g. text selected in a note) it
-  // searches for it right away; `exclude` leaves out the note it came from,
-  // which would otherwise always match itself best.
-  openSearchWindow(query, opts) {
-    if (this.unloaded) return;
-    const q = query == null ? null : queryFromSelection(query);
-    if (this.searchModal) { // already open: reuse it
-      if (q) this.searchModal.searchFor(q, opts);
-      return;
-    }
-    this.searchModal = new SearchModal(this.app, this, q, opts);
-    this.searchModal.open();
   }
 
   // Title-vs-content drift for the current note. Uses the stored title vector,
@@ -2330,13 +2263,22 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
   // Per-tab strong-match counts for the superscript markers. Counts the rows
   // each tab actually shows (post-limit, linked notes already excluded), using
   // the same number each row displays.
-  strongCounts(result) {
+  // Thresholds per tab: the note-relative ones, or the single search one.
+  strongThresholds(searching) {
+    return searching
+      ? { notes: TUNABLES.STRONG_SEARCH_MIN, blocks: TUNABLES.STRONG_SEARCH_MIN, strange: TUNABLES.STRONG_PAIR_MIN }
+      : { notes: TUNABLES.STRONG_NOTE_MIN, blocks: TUNABLES.STRONG_BLOCK_MIN, strange: TUNABLES.STRONG_PAIR_MIN };
+  }
+
+  strongCounts(result, searching) {
+    const min = this.strongThresholds(searching);
     const count = (list, valueOf, threshold) =>
       (list || []).reduce((n, r) => n + (this.isStrong(valueOf(r), threshold) ? 1 : 0), 0);
     return {
-      notes: count(result.notes, (r) => this.displayScore(r.raw, r.scaled), TUNABLES.STRONG_NOTE_MIN),
+      notes: count(result.notes, (r) => this.displayScore(r.raw, r.scaled), min.notes),
       // Blocks display `combined` (gate-adjusted) when present — see renderBlocksTab.
-      blocks: count(result.blocks, (r) => this.displayScore(r.combined != null ? r.combined : r.raw, r.scaled), TUNABLES.STRONG_BLOCK_MIN),
+      // Search results have no `combined`, so they use their plain score.
+      blocks: count(result.blocks, (r) => this.displayScore(r.combined != null ? r.combined : r.raw, r.scaled), min.blocks),
       // Pairs: body agreement, always shown raw on the sub-line.
       strange: count(result.strange, (r) => r.raw, TUNABLES.STRONG_PAIR_MIN),
     };
@@ -2631,10 +2573,10 @@ class ConnectionsView extends ItemView {
     }
 
     // Strong-match markers: a superscript on the label ("Blocks³") counting rows
-    // at/above that tab's threshold. Note-relative view only — search scores are
-    // query-vs-note, not note-vs-note, so the thresholds don't carry over.
-    const strong = this.searchMode ? null : this.plugin.strongCounts(result);
-    const strongMin = { notes: TUNABLES.STRONG_NOTE_MIN, blocks: TUNABLES.STRONG_BLOCK_MIN, strange: TUNABLES.STRONG_PAIR_MIN };
+    // at/above that tab's threshold. Search scores are query-vs-note, which run
+    // lower than note-vs-note, so search mode has its own threshold.
+    const strong = this.plugin.strongCounts(result, this.searchMode);
+    const strongMin = this.plugin.strongThresholds(this.searchMode);
     const strongNoun = { notes: ['note', 'notes'], blocks: ['block', 'blocks'], strange: ['pair', 'pairs'] };
 
     const tabs = (this._header || container).createDiv({ cls: 'lc-tabs' });
@@ -3093,227 +3035,6 @@ class DriftModal extends Modal {
 
   onClose() {
     this.contentEl.empty();
-  }
-}
-
-// ---------- search window ----------
-
-// A large search window in the middle of the screen. One card per note:
-// score, title, folder, how the note and its paragraphs scored, and its best
-// matching paragraphs. Keyboard: Enter searches (or opens the selected note
-// once results are shown), Up/Down move, Ctrl/Cmd+Enter opens in a new tab,
-// Esc closes. The last search is kept for the session, so reopening the
-// window brings you back to where you were.
-class SearchModal extends Modal {
-  constructor(app, plugin, initialQuery, opts) {
-    super(app);
-    this.plugin = plugin;
-    this.initial = initialQuery ? { query: initialQuery, opts: opts || {} } : null;
-    const last = plugin.lastSearchWindow || null;
-    this.query = this.initial ? initialQuery : (last ? last.query : '');
-    this.data = last ? last.data : null; // { query, results, searched }
-    this.selected = last ? last.selected || 0 : 0;
-    this.searching = false;
-    this.error = null;
-    this.token = 0;
-  }
-
-  onOpen() {
-    this.modalEl.addClass('lc-search-modal');
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.addClass('lc-sm');
-
-    const bar = contentEl.createDiv({ cls: 'lc-sm-bar' });
-    this.input = bar.createEl('input', {
-      cls: 'lc-sm-input',
-      attr: { type: 'text', placeholder: 'Search your notes by meaning\u2026', spellcheck: 'false' },
-    });
-    this.input.value = this.query;
-    this.status = contentEl.createDiv({ cls: 'lc-sm-status' });
-    this.list = contentEl.createDiv({ cls: 'lc-sm-results' });
-    this.footer = contentEl.createDiv({
-      cls: 'lc-sm-footer',
-      text: 'Enter search \u00B7 \u2191\u2193 move \u00B7 Enter open \u00B7 Ctrl/Cmd+Enter open in new tab \u00B7 Esc close',
-    });
-
-    this.input.addEventListener('keydown', (evt) => this.onKey(evt));
-    this.input.addEventListener('input', () => this.renderStatus());
-    this.linked = new Set();
-    this.renderAll();
-    setTimeout(() => { this.input.focus(); this.input.select(); }, 0);
-    this.loadLinked();
-    if (this.initial) this.searchFor(this.initial.query, this.initial.opts);
-  }
-
-  // Search for given text right away (from "Semantically search this").
-  searchFor(q, opts) {
-    if (!this.input) return;
-    this.input.value = q;
-    this.run(q, opts);
-  }
-
-  // Notes the open note already links to, for the "linked" badge.
-  async loadLinked() {
-    const active = this.plugin.app.workspace.getActiveFile();
-    if (!active || active.extension !== 'md') return;
-    try {
-      this.linked = this.plugin.linkedTargetsFor(await this.plugin.app.vault.cachedRead(active));
-      if (this.list) this.renderResults();
-    } catch (e) { /* no badges, nothing else lost */ }
-  }
-
-  onKey(evt) {
-    const n = this.data ? this.data.results.length : 0;
-    if (evt.key === 'ArrowDown' || evt.key === 'ArrowUp') {
-      if (!n) return;
-      evt.preventDefault();
-      this.select(this.selected + (evt.key === 'ArrowDown' ? 1 : -1));
-      return;
-    }
-    if (evt.key !== 'Enter' || evt.isComposing) return;
-    evt.preventDefault();
-    const q = this.input.value.trim();
-    // Same query as the results on screen: Enter opens the selected note.
-    if (n && this.data && q === this.data.query) {
-      this.openResult(this.data.results[this.selected], evt.ctrlKey || evt.metaKey);
-    } else {
-      this.run(q);
-    }
-  }
-
-  async run(q, opts) {
-    if (!q) return;
-    const exclude = opts && opts.exclude ? opts.exclude : null;
-    if (!this.plugin.hasFolders()) { this.error = null; this.data = null; this.renderAll(); return; }
-    const token = ++this.token; // only the latest search may draw its results
-    this.searching = true;
-    this.error = null;
-    this.renderStatus();
-    try {
-      const data = await this.plugin.searchGrouped(q, { exclude });
-      if (token !== this.token) return;
-      this.data = data;
-      this.selected = 0;
-      this.remember();
-    } catch (e) {
-      if (token !== this.token) return;
-      this.error = (e && e.message) || String(e);
-    } finally {
-      if (token === this.token) {
-        this.searching = false;
-        this.renderAll();
-      }
-    }
-  }
-
-  remember() {
-    this.plugin.lastSearchWindow = { query: this.data ? this.data.query : '', data: this.data, selected: this.selected };
-  }
-
-  select(i) {
-    const n = this.data ? this.data.results.length : 0;
-    if (!n) return;
-    this.selected = Math.max(0, Math.min(n - 1, i));
-    this.remember();
-    this.cards.forEach((c, j) => c.toggleClass('is-selected', j === this.selected));
-    const el = this.cards[this.selected];
-    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
-  }
-
-  openResult(r, newTab) {
-    if (!r) return;
-    this.close();
-    this.plugin.app.workspace.openLinkText(r.file.path, '', !!newTab);
-  }
-
-  renderAll() {
-    this.renderStatus();
-    this.renderResults();
-  }
-
-  renderStatus() {
-    const s = this.status;
-    if (!s) return;
-    s.empty();
-    s.removeClass('lc-sm-error');
-    if (this.searching) { s.setText('Searching\u2026'); return; }
-    if (this.error) {
-      s.addClass('lc-sm-error');
-      s.setText(`Search failed: ${this.error}. Is Ollama running with "${TUNABLES.MODEL}"?`);
-      return;
-    }
-    if (!this.plugin.hasFolders()) { s.setText('No folders are indexed yet.'); return; }
-    if (!this.data) { s.setText('Type a sentence or a question and press Enter.'); return; }
-    const n = this.data.results.length;
-    let text = n === 0
-      ? `Nothing matched in ${this.data.searched.toLocaleString('en-US')} notes.`
-      : `Top ${n} of ${this.data.searched.toLocaleString('en-US')} notes for \u201C${truncate(this.data.query, 80)}\u201D`;
-    if (this.data.excluded) text += ' \u00B7 not counting the note it came from';
-    if (this.input && this.input.value.trim() !== this.data.query) text += ' \u00B7 press Enter to search again';
-    if (this.plugin.embedding) text += ' \u00B7 indexing is still running, so results may be incomplete';
-    s.setText(text);
-  }
-
-  renderResults() {
-    const list = this.list;
-    if (!list) return;
-    list.empty();
-    this.cards = [];
-    if (!this.plugin.hasFolders()) {
-      const box = list.createDiv({ cls: 'lc-sm-empty' });
-      box.createDiv({ text: 'Choose which folders to index first.' });
-      const b = box.createEl('button', { cls: 'mod-cta', text: 'Choose folders' });
-      b.addEventListener('click', () => { this.close(); this.plugin.openFolderPrompt(); });
-      return;
-    }
-    if (!this.data || this.data.results.length === 0) return;
-
-    const active = this.plugin.app.workspace.getActiveFile();
-    const linked = this.linked || new Set();
-    const isLinked = (f) => linked.has(f.basename.toLowerCase()) || linked.has(f.path.replace(/\.md$/i, '').toLowerCase());
-    const fmt = (raw, scaled) => this.plugin.formatScore(raw, scaled);
-
-    this.data.results.forEach((r, i) => {
-      const card = list.createDiv({ cls: 'lc-sm-card' + (i === this.selected ? ' is-selected' : '') });
-      this.cards.push(card);
-      card.addEventListener('mouseenter', () => { if (this.selected !== i) this.select(i); });
-      card.addEventListener('click', (evt) => this.openResult(r, evt.ctrlKey || evt.metaKey));
-
-      const head = card.createDiv({ cls: 'lc-sm-head' });
-      head.createSpan({ cls: 'lc-sm-score', text: fmt(r.raw, r.scaled) });
-      const title = head.createSpan({ cls: 'lc-sm-title', text: r.file.basename });
-      title.setAttr('title', r.file.path);
-      if (active && active.path === r.file.path) head.createSpan({ cls: 'lc-sm-badge', text: 'open now' });
-      else if (isLinked(r.file)) head.createSpan({ cls: 'lc-sm-badge', text: 'linked' });
-      const copy = head.createEl('button', { cls: 'lc-sm-copy', text: 'Copy link' });
-      copy.addEventListener('click', async (evt) => {
-        evt.stopPropagation();
-        const src = active ? active.path : '';
-        await navigator.clipboard.writeText(`[[${this.plugin.app.metadataCache.fileToLinktext(r.file, src)}]]`);
-        copy.setText('Copied \u2713');
-        setTimeout(() => copy.setText('Copy link'), 1200);
-      });
-
-      const folder = r.file.parent && r.file.parent.path && r.file.parent.path !== '/' ? r.file.parent.path : 'Vault root';
-      const parts = [folder];
-      parts.push(r.noteRaw == null ? 'note too long to score as a whole' : `whole note ${fmt(r.noteRaw, r.noteScaled)}`);
-      if (r.paragraphs.length) parts.push(`best paragraph ${fmt(r.paragraphs[0].raw, r.paragraphs[0].scaled)}`);
-      parts.push(`${r.paragraphCount} ${r.paragraphCount === 1 ? 'paragraph' : 'paragraphs'}`);
-      card.createDiv({ cls: 'lc-sm-meta', text: parts.join(' \u00B7 ') });
-
-      for (const p of r.paragraphs) {
-        const row = card.createDiv({ cls: 'lc-sm-para' });
-        row.createSpan({ cls: 'lc-sm-para-score', text: fmt(p.raw, p.scaled) });
-        row.createSpan({ cls: 'lc-sm-para-text', text: truncate(p.text, TUNABLES.BLOCK_PREVIEW_CHARS) });
-      }
-    });
-  }
-
-  onClose() {
-    this.token++; // a search still running must not draw into a closed window
-    this.contentEl.empty();
-    if (this.plugin.searchModal === this) this.plugin.searchModal = null;
   }
 }
 
