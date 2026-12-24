@@ -48,7 +48,7 @@ Semantic search finds notes by meaning, even when they don't share the words you
 
 - **Obsidian on a computer** (Windows, macOS or Linux). It doesn't run on mobile.
 - **[Ollama](https://ollama.com)**, running on the same computer, with the `bge-m3` model downloaded (about 1.2 GB).
-- Ollama has to be running while you use the plugin: it's needed whenever a new or edited note is indexed, and for semantic search.
+- Ollama has to be running while you use the plugin: it's needed whenever a new or edited note is indexed, and for semantic search. If it isn't running for a while, your edits are remembered and indexed once it's back.
 - **Memory:** roughly 30 MB per 1,000 notes of four paragraphs each, so about 300 MB for 10,000.
 
 ## Setup

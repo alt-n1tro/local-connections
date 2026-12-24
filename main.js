@@ -766,6 +766,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     // vault-wide find/replace) re-embeds every touched note, not just the last
     // one, and so edits arriving during a full run aren't dropped or raced.
     this.pending = new Set();
+    this.toldSkipped = new Set(); // notes the user was told Ollama can't embed
 
     await this.loadStore();
 
@@ -950,7 +951,12 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
         this.refreshView();
         return;
       }
-      // Only embed what changed while paused — no full-vault rescan.
+      // Only embed what changed while paused — no full-vault rescan. Edits still
+      // queued from when Ollama was unavailable get another try too.
+      if (!this.embedding) {
+        for (const p of this.pending) this.dirtyWhilePaused.add(p);
+        this.pending.clear();
+      }
       const dirty = [...this.dirtyWhilePaused];
       this.dirtyWhilePaused.clear();
       if (dirty.length === 0) {
@@ -1123,16 +1129,24 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     // Not auto-rebuilding here on purpose: the model field commits on every
     // keystroke, and a half-typed name must not wipe the cache.
     if (this.storeModel !== TUNABLES.MODEL) return;
-    // An interrupted vault pass is still owed: run it (it embeds every pending
-    // path along the way, and flushes anything left over when it ends). Checked
-    // before the empty-queue bail-out, since the owed pass may be all there is.
-    if (this.vaultScanOwed && !this.paused) return this.embedVault(false);
-    if (this.pending.size === 0) return;
     if (this.paused) {
       for (const p of this.pending) this.dirtyWhilePaused.add(p);
       this.pending.clear();
       return;
     }
+    if (!this.vaultScanOwed && this.pending.size === 0) return;
+    // Ollama failed last time: check that it's back before starting again.
+    // Otherwise writing with Ollama off would pop up an error every few seconds.
+    // Everything stays queued until a later edit finds it working.
+    if (this.embedError) {
+      if (!(await this._ollamaWorks())) return;
+      if (this.embedding || this.unloaded) return; // changed while asking
+      if (this.paused) return this.flushPending(); // hands the queue to the paused set
+      this.embedError = null;
+    }
+    // An interrupted vault pass is still owed: run it. It embeds every pending
+    // path along the way, and flushes anything left over when it ends.
+    if (this.vaultScanOwed) return this.embedVault(false);
     this.embedding = true;
     try {
       // Drain in a loop: edits that land *while* we're embedding go back into
@@ -1148,15 +1162,25 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
         const paths = [...this.pending];
         this.pending.clear();
         let failed = false;
-        for (const path of paths) {
-          const file = this.app.vault.getAbstractFileByPath(path);
+        for (let i = 0; i < paths.length; i++) {
+          const file = this.app.vault.getAbstractFileByPath(paths[i]);
           if (!(file instanceof TFile) || file.extension !== 'md') continue;
           const progress = this.makeBlockProgress(
             `Local Connections: re-embedding ${file.basename}`);
           try {
             await this.embedFile(file, progress);
           } catch (e) {
+            if (await this._onlyThisNote(e, file)) {
+              // Once per note, not on every save while it's being written.
+              if (!this.toldSkipped.has(file.path)) {
+                this.toldSkipped.add(file.path);
+                new Notice(`Local Connections: skipped \u201C${file.basename}\u201D, Ollama couldn\u2019t embed it.`);
+              }
+              continue;
+            }
             new Notice(`Local Connections: embed failed — ${this.embedError}`);
+            // Keep this note and the rest queued, so these edits aren't forgotten.
+            for (const p of paths.slice(i)) this.pending.add(p);
             failed = true;
             break;
           } finally {
@@ -1214,8 +1238,10 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
         try {
           await this.embedFile(file, progress);
         } catch (e) {
+          if (await this._onlyThisNote(e, file)) continue;
           notice.setMessage(`Local Connections: embed failed \u2014 ${this.embedError}`);
           setTimeout(() => notice.hide(), 8000);
+          for (const p of paths.slice(i)) this.pending.add(p); // not forgotten: retried later
           break;
         } finally {
           progress.finish();
@@ -1683,6 +1709,29 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     }
   }
 
+  // Ollama answered, but with an error. 404 means the model isn't there, which
+  // would hit every note; anything else may be about this one text.
+  _httpError(status) {
+    const e = new Error(`Ollama responded ${status}`);
+    e.maybeThisNote = status !== 404;
+    return e;
+  }
+
+  // Does Ollama work at all right now?
+  async _ollamaWorks() {
+    try { await this.embedText('test'); return true; } catch (e) { return false; }
+  }
+
+  // After a failed embed: is it only this note? (bge-m3 is known to fail on
+  // some texts.) Then it's skipped and the rest carries on, instead of one note
+  // blocking every note after it. Its previous index entry, if any, is kept.
+  async _onlyThisNote(e, file) {
+    if (!e.maybeThisNote || !(await this._ollamaWorks())) return false;
+    console.warn('[Local Connections] skipped, Ollama could not embed it:', file.path);
+    this.embedError = null;
+    return true;
+  }
+
   // Reject a vector whose width isn't what the rest of the store uses. Mixing
   // dimensions is silent poison: cosine() returns -1 for mismatched lengths, so
   // affected notes simply stop matching anything, with no error anywhere.
@@ -1704,7 +1753,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
   async embedText(text) {
     const url = `${TUNABLES.OLLAMA_HOST.replace(/\/$/, '')}/api/embed`;
     const resp = await this._postEmbed(url, text);
-    if (!resp.ok) throw new Error(`Ollama responded ${resp.status}`);
+    if (!resp.ok) throw this._httpError(resp.status);
     const data = await resp.json();
     if (Array.isArray(data.embeddings) && data.embeddings.length) return this._checkDim(data.embeddings[0]);
     if (Array.isArray(data.embedding)) return this._checkDim(data.embedding);
@@ -1723,7 +1772,7 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     for (let i = 0; i < texts.length; i += TUNABLES.BATCH_SIZE) {
       const chunk = texts.slice(i, i + TUNABLES.BATCH_SIZE);
       const resp = await this._postEmbed(url, chunk);
-      if (!resp.ok) throw new Error(`Ollama responded ${resp.status}`);
+      if (!resp.ok) throw this._httpError(resp.status);
       const data = await resp.json();
       if (Array.isArray(data.embeddings) && data.embeddings.length === chunk.length) {
         for (const v of data.embeddings) out.push(this._checkDim(v));
@@ -1882,7 +1931,8 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
 
     const files = this.app.vault.getMarkdownFiles().filter((f) => !this.isExcluded(f));
     const total = files.length;
-    let done = 0, changed = 0;
+    let done = 0, changed = 0, skipped = 0;
+    let failed = false;
     const notice = new Notice(`Local Connections: embedding 0/${total}`, 0);
 
     try {
@@ -1904,6 +1954,9 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
         try {
           await this.embedFile(file, progress);
         } catch (e) {
+          if (await this._onlyThisNote(e, file)) { skipped++; done++; continue; }
+          failed = true;
+          this.vaultScanOwed = true; // picked up again by a later edit or resume
           notice.setMessage(
             `Local Connections: embedding failed \u2014 ${this.embedError}. Is Ollama running with "${TUNABLES.MODEL}"?`
           );
@@ -1927,13 +1980,15 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       const live = new Set(files.map((f) => f.path));
       for (const p of Object.keys(this.store)) if (!live.has(p)) delete this.store[p];
       await this.saveStore();
-      notice.setMessage(`Local Connections: ready (${total} notes, ${changed} updated).`);
-      setTimeout(() => notice.hide(), 3000);
+      notice.setMessage(`Local Connections: ready (${total} notes, ${changed} updated`
+        + (skipped ? `, ${skipped} skipped because Ollama couldn\u2019t embed ${skipped === 1 ? 'it' : 'them'}` : '') + ').');
+      setTimeout(() => notice.hide(), skipped ? 8000 : 3000);
     } finally {
       this.embedding = false;
       this.refreshView();
       // Edits that arrived while this run was going were deferred, not dropped.
-      this.flushPending();
+      // (After a failure they wait for the next edit, so it can't loop.)
+      if (!failed) this.flushPending();
     }
   }
 
@@ -2235,11 +2290,16 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
     this.refreshView();
   }
 
-  refreshView() {
+  // Redraw the open panels. A panel in search mode is only refreshed gently
+  // (see refreshWhileSearching): the active note changing or an embed finishing
+  // must not disturb a search being read or typed. `full` redraws it anyway,
+  // for changed settings, which can affect the results on screen.
+  refreshView({ full = false } = {}) {
     for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
-      // Don't clobber an active search (and its focused input) when the active
-      // note changes or embedding progresses — the user is reading while searching.
-      if (leaf.view instanceof ConnectionsView && !leaf.view.searchMode) leaf.view.render();
+      const view = leaf.view;
+      if (!(view instanceof ConnectionsView)) continue;
+      if (view.searchMode && !full) view.refreshWhileSearching();
+      else view.render();
     }
   }
 
@@ -2365,8 +2425,49 @@ class ConnectionsView extends ItemView {
     }
   }
 
+  // Fill in the parts of the toolbar that change on their own: Live/Paused and
+  // the open note's drift. Changes only those labels, so it's safe at any time,
+  // including while someone is typing in the search box.
+  updateToolbar() {
+    const container = this.containerEl.children[1];
+    const pauseBtn = container.querySelector('.lc-pause');
+    const driftBtn = container.querySelector('.lc-drift-btn');
+    if (!pauseBtn || !driftBtn) return; // nothing drawn yet
+
+    // With no folders picked there's nothing to run, so it reads as paused;
+    // clicking it then opens the folder pop-up (see togglePause).
+    const noFolders = !this.plugin.hasFolders();
+    const showPaused = this.plugin.paused || noFolders;
+    pauseBtn.toggleClass('lc-paused', showPaused);
+    pauseBtn.querySelector('.lc-pause-label').setText(showPaused ? 'Paused' : 'Live');
+    pauseBtn.setAttr('title', noFolders
+      ? 'No folders chosen yet. Click to choose what to index.'
+      : this.plugin.paused
+        ? 'Embedding is paused. Edits won\u2019t re-embed. Click to resume and catch up.'
+        : 'Pause live re-embedding while you write. The panel keeps working off existing vectors.');
+
+    const file = this.plugin.app.workspace.getActiveFile();
+    const d = file && file.extension === 'md' ? this.plugin.computeDrift(file) : null;
+    driftBtn.setText(d && d.ready && d.titleBody != null
+      ? `Drift ${d.titleBody.toFixed(TUNABLES.SCORE_DECIMALS)}`
+      : 'Drift \u2014');
+  }
+
+  // Something changed (note switched, edit indexed, paused, ...) while search is
+  // open. Update the toolbar and leave the search box and results alone. If the
+  // search box isn't on screen, the panel is showing the "choose folders"
+  // prompt instead; redraw it, since that may just have been resolved.
+  refreshWhileSearching() {
+    if (this.containerEl.children[1].querySelector('.lc-search-input')) this.updateToolbar();
+    else this.render();
+  }
+
   async _render() {
     const container = this.containerEl.children[1];
+    // If the cursor is in the search box, put it back after the rebuild.
+    const oldInput = container.querySelector('.lc-search-input');
+    this._searchCaret = oldInput && oldInput.ownerDocument.activeElement === oldInput
+      ? [oldInput.selectionStart, oldInput.selectionEnd] : null;
     // Expanding a row re-renders the whole panel, which recreates the scroll
     // region and would jump you back to the top — losing the row you just
     // clicked. Remember where the list was scrolled and restore it after the
@@ -2386,42 +2487,20 @@ class ConnectionsView extends ItemView {
     const header = container.createDiv({ cls: 'lc-header' });
     this._header = header;
     const toolbar = header.createDiv({ cls: 'lc-toolbar' });
-    // With no folders picked there's nothing to run, so it reads as paused;
-    // clicking it then opens the folder pop-up (see togglePause).
-    const noFolders = !this.plugin.hasFolders();
-    const showPaused = this.plugin.paused || noFolders;
-    const pauseBtn = toolbar.createEl('button', {
-      cls: 'lc-pause' + (showPaused ? ' lc-paused' : ''),
-    });
-    pauseBtn.createSpan({ cls: 'lc-pause-label', text: showPaused ? 'Paused' : 'Live' });
-    const hint = noFolders
-      ? 'No folders chosen yet. Click to choose what to index.'
-      : this.plugin.paused
-        ? 'Embedding is paused. Edits won\u2019t re-embed. Click to resume and catch up.'
-        : 'Pause live re-embedding while you write. The panel keeps working off existing vectors.';
-    pauseBtn.setAttr('title', hint);
+    const pauseBtn = toolbar.createEl('button', { cls: 'lc-pause' });
+    pauseBtn.createSpan({ cls: 'lc-pause-label' });
     pauseBtn.addEventListener('click', () => {
       this.plugin.togglePause();
-      // togglePause flips paused synchronously, but its refreshView() skips
-      // search-mode views (so a search isn't clobbered). Re-render this view
-      // directly so the Live/Paused label updates even while search is open.
-      this.render();
+      this.updateToolbar();
     });
 
     // Drift button shows the live title-drift (title vs body) cosine. High = the
     // title matches the note's content; low = the note may have drifted. Click
     // opens the per-block breakdown.
-    const activeFile = this.plugin.app.workspace.getActiveFile();
-    let driftLabel = 'Drift \u2014';
-    if (activeFile && activeFile.extension === 'md') {
-      const d = this.plugin.computeDrift(activeFile);
-      if (d.ready && d.titleBody != null) {
-        driftLabel = `Drift ${d.titleBody.toFixed(TUNABLES.SCORE_DECIMALS)}`;
-      }
-    }
-    const driftBtn = toolbar.createEl('button', { cls: 'lc-drift-btn', text: driftLabel });
+    const driftBtn = toolbar.createEl('button', { cls: 'lc-drift-btn' });
     driftBtn.setAttr('title', 'Title\u2194body drift (higher = title matches content). Click for the per-block breakdown.');
     driftBtn.addEventListener('click', () => this.plugin.openDriftModal());
+    this.updateToolbar();
 
     // Semantic search toggle. Highlighted while active. Puts a query box + the
     // same two-tab results into the panel without touching the open note.
@@ -2436,7 +2515,9 @@ class ConnectionsView extends ItemView {
     // never paint over the fixed toolbar/tabs. Banners stay in the header.
     const scroll = container.createDiv({ cls: 'lc-scroll' });
 
-    if (this.plugin.embedError) {
+    // (Not in search mode: searching has its own error message, and hiding the
+    // search box would leave no way to try again.)
+    if (this.plugin.embedError && !this.searchMode) {
       scroll.createDiv({
         cls: 'lc-empty',
         text: `Embedding error: ${this.plugin.embedError}. Check that Ollama is running and "${TUNABLES.MODEL}" is pulled.`,
@@ -2615,6 +2696,7 @@ class ConnectionsView extends ItemView {
 
   toggleSearch() {
     this.searchMode = !this.searchMode;
+    this.focusSearch = this.searchMode;
     // Search results never have a Strange pairs tab; land on Notes instead of
     // a tab bar with nothing highlighted.
     if (this.searchMode && this.activeTab === 'strange') {
@@ -2647,6 +2729,7 @@ class ConnectionsView extends ItemView {
 
   async runSearch(query, opts) {
     this.searchQuery = query;
+    this.focusSearch = true;
     this.searchExclude = opts && opts.exclude ? opts.exclude : null;
     const token = this.searchToken = (this.searchToken || 0) + 1; // only the latest search draws
     const q = (query || '').trim();
@@ -2689,12 +2772,26 @@ class ConnectionsView extends ItemView {
       attr: { type: 'text', placeholder: 'Search by meaning… (press Enter)' },
     });
     input.value = this.searchQuery;
+    // Remember half-typed text, so a redraw (switching tabs, expanding a row)
+    // doesn't throw it away.
+    input.addEventListener('input', () => { this.searchQuery = input.value; });
     input.addEventListener('keydown', (evt) => {
       if (evt.key === 'Enter') { evt.preventDefault(); this.runSearch(input.value); }
     });
-    // Focus without stealing the cursor mid-typing on unrelated re-renders: only
-    // (re)focus when this is a fresh entry into search mode or right after a run.
-    setTimeout(() => { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }, 0);
+    // Take the cursor only when search was just opened or run. On any other
+    // redraw, keep it where it was: in the box, or wherever else it is.
+    if (this._searchCaret) {
+      input.focus();
+      input.setSelectionRange(...this._searchCaret);
+    }
+    if (this.focusSearch) {
+      setTimeout(() => {
+        if (!input.isConnected) return; // redrawn meanwhile; the new box takes it
+        this.focusSearch = false;
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }, 0);
+    }
 
     if (this.searching) {
       container.createDiv({ cls: 'lc-banner', text: 'Searching…' });
@@ -3255,7 +3352,7 @@ class LocalConnectionsSettingTab extends PluginSettingTab {
     // one panel refresh, rather than firing on every tick.
     this.applyDebounced = debounce(() => {
       this.plugin.saveSettings();
-      this.plugin.refreshView();
+      this.plugin.refreshView({ full: true });
     }, 350, false);
   }
 
@@ -3307,7 +3404,7 @@ class LocalConnectionsSettingTab extends PluginSettingTab {
       .setDesc('Back to the defaults. Your folders and index are kept.')
       .addButton((b) => b.setButtonText('Reset').setWarning().onClick(async () => {
         await this.plugin.resetSettings();
-        this.plugin.refreshView();
+        this.plugin.refreshView({ full: true });
         this.display(); // re-render so the controls show the defaults
         new Notice('Local Connections: settings reset to defaults.');
       }));
@@ -3414,7 +3511,7 @@ class LocalConnectionsSettingTab extends PluginSettingTab {
     TUNABLES[item.key] = coerceSetting(item, raw, TUNABLE_DEFAULTS[item.key]);
     if (immediate) {
       this.plugin.saveSettings();
-      this.plugin.refreshView();
+      this.plugin.refreshView({ full: true });
     } else {
       this.applyDebounced();
     }
