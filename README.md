@@ -18,13 +18,14 @@ Open a note and the side panel shows three tabs:
 - **Blocks**: single paragraphs from anywhere in your vault that match a paragraph in your note. This is the useful one for long notes like diary entries, where one paragraph can connect to something the rest of the note has nothing to do with.
 - **Pairs**: notes with very different titles but similar content. These tend to be the surprising connections. The tab only appears when there are any.
 
-A small number on a tab, like Blocks², tells you how many results in it are strong matches, so you notice them even while you're on another tab.
+A small number on a tab, like Blocks², tells you how many results in it are strong matches, so you notice them even while you're on another tab. This works in semantic search too, with its own, lower threshold, because a typed search scores lower against a note than two notes do against each other.
 
 Notes you already link to are left out. Every result has a **Copy link** button.
 
 Also in the panel:
 
 - **Semantic search**: type a sentence and find notes and paragraphs by meaning, not exact words.
+- **Semantically search this**: select text in a note, right-click, and choose *Semantically search this*. It searches in the side panel. The note you're in is left out of the results.
 - **Drift**: how well the current note's title still fits what you wrote. Click it to see which paragraphs drift away from it.
 - **Gravity**: a small box at the top of the Notes tab with notes your recent writing keeps coming back to. You can turn it off in the settings.
 - **Pause**: stops re-indexing while you write. It catches up when you resume.
@@ -47,7 +48,7 @@ Semantic search finds notes by meaning, even when they don't share the words you
 
 - **Obsidian on a computer** (Windows, macOS or Linux). It doesn't run on mobile.
 - **[Ollama](https://ollama.com)**, running on the same computer, with the `bge-m3` model downloaded (about 1.2 GB).
-- Ollama has to be running while you use the plugin: it's needed whenever a new or edited note is indexed, and for semantic search.
+- Ollama has to be running while you use the plugin: it's needed whenever a new or edited note is indexed, and for semantic search. If it isn't running for a while, your edits are remembered and indexed once it's back.
 - **Memory:** roughly 30 MB per 1,000 notes of four paragraphs each, so about 300 MB for 10,000.
 
 ## Setup
