@@ -809,11 +809,14 @@ module.exports = class LocalConnectionsPlugin extends Plugin {
       })
     );
 
-    this.registerEvent(
-      this.app.workspace.on('active-leaf-change', liveDebounce(() => {
-        this.refreshView();
-      }, 'SWITCH_DEBOUNCE_MS', true))
-    );
+    // The open note changed. Both events are needed: 'active-leaf-change' is about
+    // tabs, and opening another note in the SAME tab is only guaranteed to fire
+    // 'file-open' (which also comes once the new file is really the active one;
+    // without it the panel could show the previous note's drift and results).
+    // They share one debounce, so a switch that fires both refreshes once.
+    const noteSwitched = liveDebounce(() => { this.refreshView(); }, 'SWITCH_DEBOUNCE_MS', true);
+    this.registerEvent(this.app.workspace.on('active-leaf-change', noteSwitched));
+    this.registerEvent(this.app.workspace.on('file-open', noteSwitched));
 
     // Note edits. The debounced callback only ever fires with the LAST file of a
     // burst, so we must not embed straight from its argument — a vault-wide
